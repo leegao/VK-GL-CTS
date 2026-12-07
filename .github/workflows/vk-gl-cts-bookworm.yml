@@ -172,10 +172,10 @@ jobs:
       - name: Run GPU-free sanity checks
         run: |
           if [ -x build/modules/internal/de-internal-tests ]; then
-            ./build/modules/internal/de-internal-tests
+            (cd build/modules/internal && ./de-internal-tests --deqp-log-filename=/tmp/de-internal-tests.qpa)
           fi
           if [ -x build/external/vulkancts/modules/vulkan/deqp-vk ]; then
-            ./build/external/vulkancts/modules/vulkan/deqp-vk --help >/dev/null
+            (cd build/external/vulkancts/modules/vulkan && ./deqp-vk --help >/dev/null)
           fi
 
       - name: Stage Vulkan CTS and tools
