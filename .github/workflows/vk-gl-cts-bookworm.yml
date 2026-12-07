@@ -1,8 +1,12 @@
-name: VK-GL-CTS Vulkan Build (Debian Bookworm)
+name: VK-GL-CTS Vulkan Builds (Parameterized Matrix)
 
-# Vulkan-only build of VK-GL-CTS inside debian:bookworm for Bookworm runtime
-# containers (e.g., gVisor sandboxes). Strips out GLES, EGL, GLCTS, and VulkanSC
-# by default via SELECTED_BUILD_TARGETS.
+# Parameterized Vulkan-only workflow for VK-GL-CTS on debian:bookworm.
+# Produces stripped binaries + runtime data bundles for Bookworm containers
+# (e.g., gVisor sandboxes).
+#
+# Variants:
+#   * vulkan_headless : Pure headless Vulkan (DEQP_SUPPORT_HEADLESS=1, no X11/Wayland/GLX)
+#   * default         : Full Linux WSI (X11/XCB/Wayland/DRM + pbuffer/offscreen)
 
 on:
   push:
@@ -30,13 +34,13 @@ on:
   workflow_dispatch:
     inputs:
       deqp_target:
-        description: 'CMake DEQP_TARGET backend'
+        description: 'Target DEQP_TARGET variant(s)'
         type: choice
-        default: 'default'
+        default: 'both'
         options:
-          - 'default'
+          - 'both'
           - 'vulkan_headless'
-          - 'wayland'
+          - 'default'
       build_type:
         description: 'CMake build type'
         type: choice
@@ -62,11 +66,62 @@ permissions:
   contents: read
 
 jobs:
+  select:
+    name: Resolve Vulkan CTS build matrix
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - name: Build variant matrix
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          IN_TARGET: ${{ inputs.deqp_target || 'both' }}
+          IN_BUILD_TYPE: ${{ inputs.build_type || 'Release' }}
+          IN_SELECTED: ${{ inputs.selected_targets || 'deqp-vk vk-build-programs de-internal-tests executor' }}
+          IN_VIDEO: ${{ inputs.fetch_video_samples || 'false' }}
+          IN_STRIP: ${{ inputs.strip_binaries || 'true' }}
+        run: |
+          python3 - << 'PY'
+          import json, os
+
+          event = os.environ.get("EVENT_NAME", "push")
+          in_target = os.environ.get("IN_TARGET") or "both"
+          build_type = os.environ.get("IN_BUILD_TYPE") or "Release"
+          selected = os.environ.get("IN_SELECTED") or "deqp-vk vk-build-programs de-internal-tests executor"
+          fetch_video = os.environ.get("IN_VIDEO", "false").lower() == "true"
+          strip_bins = os.environ.get("IN_STRIP", "true").lower() == "true"
+
+          if event != "workflow_dispatch" or in_target == "both":
+              targets = ["vulkan_headless", "default"]
+          else:
+              targets = [in_target]
+
+          include = [
+              {
+                  "deqp_target": t,
+                  "build_type": build_type,
+                  "selected_targets": selected,
+                  "fetch_video_samples": fetch_video,
+                  "strip_binaries": strip_bins,
+              }
+              for t in targets
+          ]
+          payload = json.dumps({"include": include})
+          print(f"Matrix ({len(include)} jobs): {[(x['deqp_target'], x['build_type']) for x in include]}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"matrix={payload}\n")
+          PY
+
   build:
-    name: VK-CTS [${{ inputs.deqp_target || 'default' }}, ${{ inputs.build_type || 'Release' }}, bookworm]
+    name: VK-CTS [${{ matrix.deqp_target }}, ${{ matrix.build_type }}, bookworm]
+    needs: select
     runs-on: ubuntu-latest
     container:
       image: debian:bookworm
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.select.outputs.matrix) }}
     steps:
       - name: Install base tools
         run: |
@@ -78,36 +133,35 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install build dependencies
+      - name: Install build dependencies (${{ matrix.deqp_target }})
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends \
-            build-essential cmake ninja-build pkg-config \
+          PKGS="build-essential cmake ninja-build pkg-config \
             zlib1g-dev libpng-dev \
-            libx11-dev libx11-xcb-dev libxcb1-dev libxext-dev \
-            libwayland-dev libwayland-bin wayland-protocols \
-            libdrm-dev libgbm-dev \
-            libglvnd-dev libvulkan-dev \
-            xz-utils binutils
+            libdrm-dev libgbm-dev libvulkan-dev \
+            xz-utils binutils"
+          if [ "${{ matrix.deqp_target }}" = "default" ]; then
+            PKGS="$PKGS \
+              libx11-dev libx11-xcb-dev libxcb1-dev libxext-dev \
+              libwayland-dev libwayland-bin wayland-protocols \
+              libglvnd-dev"
+          fi
+          apt-get install -y --no-install-recommends $PKGS
 
       - name: Fetch external CTS sources
         run: |
           python3 external/fetch_sources.py
-          if [ "${{ inputs.fetch_video_samples || 'false' }}" = "true" ]; then
+          if [ "${{ matrix.fetch_video_samples }}" = "true" ]; then
             python3 external/fetch_video_decode_samples.py
             python3 external/fetch_video_encode_samples.py
           fi
 
-      - name: Configure (${{ inputs.deqp_target || 'default' }}, ${{ inputs.build_type || 'Release' }})
+      - name: Configure (${{ matrix.deqp_target }}, ${{ matrix.build_type }})
         run: |
-          TARGET="${{ inputs.deqp_target || 'default' }}"
-          BUILD_TYPE="${{ inputs.build_type || 'Release' }}"
-          SELECTED="${{ inputs.selected_targets || 'deqp-vk vk-build-programs de-internal-tests executor' }}"
-
           cmake -S . -B build -G Ninja \
-            -DCMAKE_BUILD_TYPE="$BUILD_TYPE" \
-            -DDEQP_TARGET="$TARGET" \
-            -DSELECTED_BUILD_TARGETS="$SELECTED" \
+            -DCMAKE_BUILD_TYPE="${{ matrix.build_type }}" \
+            -DDEQP_TARGET="${{ matrix.deqp_target }}" \
+            -DSELECTED_BUILD_TARGETS="${{ matrix.selected_targets }}" \
             -DCMAKE_JOB_POOLS="link=2" \
             -DCMAKE_JOB_POOL_LINK="link"
 
@@ -142,7 +196,6 @@ jobs:
             fi
           }
 
-          # Vulkan CTS binary + shader builder + data/caselists
           for p in \
             build/external/vulkancts/modules/vulkan/deqp-vk \
             build/external/vulkancts/modules/vulkan/vk-build-programs \
@@ -160,7 +213,6 @@ jobs:
               -exec sh -c 'for d in "$@"; do mkdir -p "$0/$(dirname "$d")"; cp -a "$d" "$0/$d"; done' "$STAGE/vulkan" {} +
           fi
 
-          # Internal tests + executor/log tools
           for p in \
             build/modules/internal/de-internal-tests \
             build/modules/internal/internal \
@@ -175,7 +227,7 @@ jobs:
             copy_if_exists "$p" "$STAGE/tools"
           done
 
-          if [ "${{ inputs.strip_binaries || 'true' }}" = "true" ]; then
+          if [ "${{ matrix.strip_binaries }}" = "true" ]; then
             find "$STAGE" -type f -executable -exec sh -c '
               for f in "$@"; do
                 if file_hdr=$(head -c 4 "$f" 2>/dev/null) && [ "$file_hdr" = "$(printf "\177ELF")" ]; then
@@ -187,16 +239,16 @@ jobs:
 
           for suite in vulkan tools; do
             if [ -d "$STAGE/$suite/build" ]; then
-              tar -cJf "$OUT/vkcts-${suite}-bookworm.tar.xz" -C "$STAGE/$suite/build" .
+              tar -cJf "$OUT/vkcts-${suite}-${{ matrix.deqp_target }}-bookworm.tar.xz" -C "$STAGE/$suite/build" .
             fi
           done
 
           ls -lh "$OUT"
 
-      - name: Upload Vulkan CTS artifacts
+      - name: Upload Vulkan CTS artifacts (${{ matrix.deqp_target }})
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: vkcts-bookworm-${{ inputs.deqp_target || 'default' }}-${{ inputs.build_type || 'Release' }}
+          name: vkcts-bookworm-${{ matrix.deqp_target }}-${{ matrix.build_type }}
           path: out/*.tar.xz
           retention-days: 5
