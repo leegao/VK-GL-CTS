@@ -181,7 +181,7 @@ jobs:
       - name: Stage Vulkan CTS and tools
         if: always()
         run: |
-          set -euo pipefail
+          set -e
           STAGE=stage
           OUT=out
           rm -rf "$STAGE" "$OUT"
