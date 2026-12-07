@@ -1,0 +1,241 @@
+name: VK-GL-CTS Builds (Debian Bookworm)
+
+# Full build of VK-GL-CTS inside debian:bookworm for Bookworm runtime containers
+# (e.g., gVisor sandboxes). Produces stripped binaries + runtime data bundles.
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'CMakeLists.txt'
+      - 'framework/**'
+      - 'modules/**'
+      - 'external/**'
+      - 'targets/**'
+      - 'scripts/**'
+      - '.github/workflows/vk-gl-cts-bookworm.yml'
+  pull_request:
+    paths:
+      - 'CMakeLists.txt'
+      - 'framework/**'
+      - 'modules/**'
+      - 'external/**'
+      - 'targets/**'
+      - 'scripts/**'
+      - '.github/workflows/vk-gl-cts-bookworm.yml'
+  workflow_dispatch:
+    inputs:
+      deqp_target:
+        description: 'CMake DEQP_TARGET backend'
+        type: choice
+        default: 'default'
+        options:
+          - 'default'
+          - 'surfaceless'
+          - 'vulkan_headless'
+          - 'x11_egl'
+          - 'wayland'
+      build_type:
+        description: 'CMake build type'
+        type: choice
+        default: 'Release'
+        options:
+          - 'Release'
+          - 'RelWithDebInfo'
+          - 'Debug'
+      selected_targets:
+        description: 'Space-separated SELECTED_BUILD_TARGETS (empty = full build)'
+        type: string
+        default: ''
+      fetch_video_samples:
+        description: 'Download Vulkan Video decode/encode sample clips'
+        type: boolean
+        default: false
+      strip_binaries:
+        description: 'Strip debug symbols from staged executables'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: VK-GL-CTS [${{ inputs.deqp_target || 'default' }}, ${{ inputs.build_type || 'Release' }}, bookworm]
+    runs-on: ubuntu-latest
+    container:
+      image: debian:bookworm
+    steps:
+      - name: Install base tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates curl git python3 python3-lxml
+
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config \
+            zlib1g-dev libpng-dev \
+            libx11-dev libx11-xcb-dev libxcb1-dev libxext-dev \
+            libwayland-dev wayland-protocols \
+            libdrm-dev libgbm-dev \
+            libglvnd-dev mesa-common-dev libgles2-mesa-dev libegl1-mesa-dev \
+            libvulkan-dev \
+            xz-utils binutils
+
+      - name: Fetch external CTS sources
+        run: |
+          python3 external/fetch_sources.py
+          if [ "${{ inputs.fetch_video_samples || 'false' }}" = "true" ]; then
+            python3 external/fetch_video_decode_samples.py
+            python3 external/fetch_video_encode_samples.py
+          fi
+
+      - name: Configure (${{ inputs.deqp_target || 'default' }}, ${{ inputs.build_type || 'Release' }})
+        run: |
+          TARGET="${{ inputs.deqp_target || 'default' }}"
+          BUILD_TYPE="${{ inputs.build_type || 'Release' }}"
+          SELECTED="${{ inputs.selected_targets || '' }}"
+
+          EXTRA_ARGS=""
+          if [ -n "$SELECTED" ]; then
+            EXTRA_ARGS="-DSELECTED_BUILD_TARGETS=$SELECTED"
+          fi
+
+          # Cap concurrent link jobs to avoid OOM when linking deqp-vk, deqp-vksc, and glcts
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_BUILD_TYPE="$BUILD_TYPE" \
+            -DDEQP_TARGET="$TARGET" \
+            -DCMAKE_JOB_POOLS="link=2" \
+            -DCMAKE_JOB_POOL_LINK="link" \
+            $EXTRA_ARGS
+
+      - name: Build VK-GL-CTS
+        run: |
+          cmake --build build -j "$(nproc)"
+
+      - name: Run GPU-free sanity checks
+        run: |
+          if [ -x build/modules/internal/de-internal-tests ]; then
+            ./build/modules/internal/de-internal-tests
+          fi
+          for bin in \
+            build/external/vulkancts/modules/vulkan/deqp-vk \
+            build/external/openglcts/modules/glcts \
+            build/modules/gles31/deqp-gles31 \
+            build/modules/egl/deqp-egl; do
+            if [ -x "$bin" ]; then
+              "$bin" --help >/dev/null
+            fi
+          done
+
+      - name: Stage test suites and tools
+        if: always()
+        run: |
+          set -euo pipefail
+          STAGE=stage
+          OUT=out
+          rm -rf "$STAGE" "$OUT"
+          mkdir -p "$STAGE/vulkan" "$STAGE/opengl" "$STAGE/tools" "$OUT"
+
+          copy_if_exists() {
+            local src="$1"
+            local dst_root="$2"
+            if [ -e "$src" ]; then
+              mkdir -p "$dst_root/$(dirname "$src")"
+              cp -a "$src" "$dst_root/$src"
+            fi
+          }
+
+          # 1. Vulkan & Vulkan SC CTS (preserving build/ relative layout for sibling data dirs)
+          for p in \
+            build/external/vulkancts/modules/vulkan/deqp-vk \
+            build/external/vulkancts/modules/vulkan/deqp-vksc \
+            build/external/vulkancts/modules/vulkan/vk-build-programs \
+            build/external/vulkancts/modules/vulkan/vulkan \
+            build/external/vulkancts/modules/vulkan/vk-default \
+            build/external/vulkancts/modules/vulkan/amber \
+            build/external/vulkancts/vkscserver/vksc-server \
+            build/external/vulkancts/vkscserver/vksc-server-tests \
+            build/external/vulkancts/vkscpc/vksc-pipeline-compiler; do
+            copy_if_exists "$p" "$STAGE/vulkan"
+          done
+          # Copy any android/cts/main/<subdir> data dirs staged under vulkan/
+          if [ -d build/external/vulkancts/modules/vulkan ]; then
+            find build/external/vulkancts/modules/vulkan -maxdepth 1 -mindepth 1 -type d \
+              ! -name 'CMakeFiles' \
+              ! -name 'amber' \
+              ! -name 'vulkan' \
+              ! -name 'vk-default' \
+              -exec sh -c 'for d in "$@"; do mkdir -p "$0/$(dirname "$d")"; cp -a "$d" "$0/$d"; done' "$STAGE/vulkan" {} +
+          fi
+
+          # 2. OpenGL / OpenGL ES / EGL / Internal CTS
+          for p in \
+            build/external/openglcts/modules/glcts \
+            build/external/openglcts/modules/cts-runner \
+            build/external/openglcts/modules/gl_cts \
+            build/external/openglcts/modules/gles2 \
+            build/external/openglcts/modules/gles3 \
+            build/external/openglcts/modules/gles31 \
+            build/modules/gles2/deqp-gles2 \
+            build/modules/gles2/gles2 \
+            build/modules/gles3/deqp-gles3 \
+            build/modules/gles3/gles3 \
+            build/modules/gles31/deqp-gles31 \
+            build/modules/gles31/gles31 \
+            build/modules/egl/deqp-egl \
+            build/modules/internal/de-internal-tests \
+            build/modules/internal/internal; do
+            copy_if_exists "$p" "$STAGE/opengl"
+          done
+
+          # 3. Executor / ExecServer utilities
+          for p in \
+            build/execserver/execserver \
+            build/execserver/execserver-test \
+            build/execserver/execserver-client \
+            build/executor/executor \
+            build/executor/testlog-to-csv \
+            build/executor/testlog-to-xml \
+            build/executor/testlog-to-junit \
+            build/executor/extract-values \
+            build/executor/extract-shader-programs \
+            build/executor/merge-testlogs \
+            build/executor/extract-sample-lists; do
+            copy_if_exists "$p" "$STAGE/tools"
+          done
+
+          # Strip ELF executables if requested
+          if [ "${{ inputs.strip_binaries || 'true' }}" = "true" ]; then
+            find "$STAGE" -type f -executable -exec sh -c '
+              for f in "$@"; do
+                if file_hdr=$(head -c 4 "$f" 2>/dev/null) && [ "$file_hdr" = "$(printf "\177ELF")" ]; then
+                  strip --strip-unneeded "$f" || true
+                fi
+              done
+            ' _ {} +
+          fi
+
+          # Package bundles (strip leading build/ prefix inside archives)
+          for suite in vulkan opengl tools; do
+            if [ -d "$STAGE/$suite/build" ]; then
+              tar -cJf "$OUT/vkglcts-${suite}-bookworm.tar.xz" -C "$STAGE/$suite/build" .
+            fi
+          done
+
+          ls -lh "$OUT"
+
+      - name: Upload CTS test artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: vkglcts-bookworm-${{ inputs.deqp_target || 'default' }}-${{ inputs.build_type || 'Release' }}
+          path: out/*.tar.xz
+          retention-days: 5
